@@ -59,44 +59,56 @@ class role_mission_get(Module):
                 return quest_id
         return 0
 
-    async def receive_reward_if_available(self, client: pcrclient, mission_id: int) -> bool:
+    async def get_mission(self, client: pcrclient, mission_id: int):
         top = await client.mission_index()
-        mission = next((mission for mission in top.missions if mission.mission_id == mission_id), None)
-        if mission is None or mission.mission_status != eMissionStatusType.EnableReceive:
-            return False
+        missions = [mission for mission in top.missions if mission.mission_id == mission_id]
+        if len(missions) > 1:
+            raise ValueError("职能券任务不唯一！")
+        return missions[0] if missions else None
 
+    async def receive_reward(self, client: pcrclient):
         response = await client.mission_receive(1)
         reward = await client.serialize_reward_summary(response.rewards)
         self._log("领取了职能券任务奖励，获得了:\n" + reward)
-        return True
 
     async def do_task(self, client: pcrclient):
         mission_data = db.VIP_mission
         if mission_data is None:
             raise ValueError("未找到职能券任务！")
-        top = await client.mission_index()
-        missions = [m for m in top.missions if m.mission_id == mission_data.daily_mission_id]
-        if len(missions) == 0:
-            mission = None
-        elif len(missions) > 1:
-            raise ValueError("职能券任务不唯一！")
-        else:
-            mission = missions[0]
-        remain = mission_data.condition_num - (mission.clear_num or 0) if mission else mission_data.condition_num
-        if mission and mission.mission_status == eMissionStatusType.EnableReceive:
-            await self.receive_reward_if_available(client, mission_data.daily_mission_id)
-            return
-        if mission and (mission.mission_status != eMissionStatusType.NoClear or remain <= 0):
-            raise SkipError("职能券任务已完成")
 
-        with client.override_config({
-            'quest_skip_remaining': remain,
-        }):
+        mission_id = mission_data.daily_mission_id
+        target = mission_data.condition_num
+        mission = await self.get_mission(client, mission_id)
+        if mission:
+            if mission.mission_status == eMissionStatusType.AlreadyReceive:
+                raise SkipError("职能券任务已领取")
+            if mission.mission_status == eMissionStatusType.EnableReceive:
+                await self.receive_reward(client)
+                return
+            if mission.mission_status != eMissionStatusType.NoClear:
+                self._warn("职能券任务当前无法领取")
+                return
+
+        progress = (mission.clear_num or 0) if mission else 0
+        with client.override_config({'quest_skip_remaining': max(0, target - progress)}):
             def get_remaining() -> int:
                 remaining = client.quest_skip_remaining
                 if remaining is None:
                     raise RuntimeError("职能券任务扫荡次数未初始化")
                 return remaining
+
+            async def refresh_progress() -> bool:
+                nonlocal progress
+                current = await self.get_mission(client, mission_id)
+                if current and current.mission_status == eMissionStatusType.EnableReceive:
+                    await self.receive_reward(client)
+                    return True
+                if current and current.mission_status == eMissionStatusType.AlreadyReceive:
+                    self._log("职能券任务已领取")
+                    return True
+                progress = (current.clear_num or 0) if current else 0
+                client.set_quest_skip_remaining(max(0, target - progress))
+                return False
 
             for force, order in [(False, self.first_order), (True, self.second_order)]:
                 if get_remaining() <= 0:
@@ -126,21 +138,23 @@ class role_mission_get(Module):
                         raise PanicError(f"{sweep.name}执行失败: {result.log}")
                     if result.status == eResultStatus.ERROR:
                         raise ValueError(f"{sweep.name}执行失败: {result.log}")
+                    if clear_count and await refresh_progress():
+                        return
 
-            if get_remaining() <= 0:
-                await self.receive_reward_if_available(client, mission_data.daily_mission_id)
-                return
+            if get_remaining() > 0:
+                quest_id = await self.get_target_quest(client)
+                if not quest_id:
+                    self._log("没有可扫荡的活动普图或N图")
+                else:
+                    while get_remaining() > 0:
+                        previous_progress = progress
+                        _, clear_count, no_stamina = await client.quest_skip_aware(
+                            quest_id, get_remaining(), recover=False
+                        )
+                        self._log(f"{db.get_quest_name(quest_id)}: 扫荡{clear_count}次")
+                        if await refresh_progress():
+                            return
+                        if no_stamina or progress <= previous_progress:
+                            break
 
-            quest_id = await self.get_target_quest(client)
-            if not quest_id:
-                self._warn("没有可扫荡的活动普图或N图")
-                return
-
-            _, clear_count, no_stamina = await client.quest_skip_aware(
-                quest_id, get_remaining(), recover=False
-            )
-            self._log(f"{db.get_quest_name(quest_id)}: 扫荡{clear_count}次")
-            if no_stamina or get_remaining() > 0:
-                self._warn(f"职能券任务还需扫荡{get_remaining()}次")
-            else:
-                await self.receive_reward_if_available(client, mission_data.daily_mission_id)
+            self._warn(f"职能券任务奖励未领取（服务端进度 {progress}/{target}）")

@@ -1836,8 +1836,17 @@ class pcrclient(apiclient):
                 break
 
     async def quest_skip_aware(self, quest: int, times: int, recover: bool = False, is_total: bool = False) -> Tuple[List[InventoryInfo], int, bool]:
-        if self.quest_skip_remaining is not None and self.quest_skip_remaining <= 0:
-            raise AbortError("已达扫荡次数目标")
+        if self.quest_skip_remaining is not None:
+            if self.quest_skip_remaining <= 0:
+                raise AbortError("已达扫荡次数目标")
+            if not (
+                db.is_normal_quest(quest)
+                or db.is_hard_quest(quest)
+                or db.is_very_hard_quest(quest)
+                or db.is_event_quest(quest)
+                or db.is_shiori_quest(quest)
+            ):
+                raise SkipError("关卡不适用于职能券任务")
         name = db.get_quest_name(quest)
         if db.is_event_quest(quest):
             if not quest in db.quest_to_event:
