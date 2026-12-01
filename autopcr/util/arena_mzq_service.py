@@ -28,7 +28,6 @@ from .arena_training import (TrainingError, TrainingSnapshot, ActualArenaQueryRe
 log = logging.getLogger(__name__)
 VALIDATION_VERSION = 3
 REPEAT_COUNT = 10
-MIN_WINS = 8
 
 
 class RecommendationError(Exception):
@@ -268,7 +267,7 @@ class CounterattackService:
                             BattleFramesList=[v[1] for v in data["samples"]],
                             CurrentSeedList=[v[2] for v in data["samples"]])
                 record = validate_response(item, attack, defend, timestamp)
-                if record.wins >= MIN_WINS:
+                if record.wins == REPEAT_COUNT:
                     records.append(record)
             except (ValueError, TypeError, KeyError, IndexError, RecommendationError):
                 log.warning("忽略损坏的回刺缓存记录")
@@ -456,7 +455,7 @@ class CounterattackService:
             try:
                 record = validate_response(item, attack, defend)
                 assert_formal_units(item, request['PlayerList'], request['EnemyList'])
-                if record.wins >= MIN_WINS:
+                if record.wins == REPEAT_COUNT:
                     records.append(record)
             except (RecommendationError, TrainingError) as error:
                 errors.append(str(error))
@@ -572,7 +571,8 @@ class CounterattackService:
                 except Exception as error:
                     log.warning("回刺模型推理失败：%s", type(error).__name__)
                     raise RecommendationError("模型推理：加载或候选生成失败") from None
-                candidates = [team for team in candidates if valid_team(team, available)]
+                candidates = [team for team in candidates
+                              if valid_team(team, available) and team not in cached_attacks[index]]
                 if not candidates:
                     return
                 fresh, invalid = await self._simulate(session, endpoint, state, candidates, defend, snapshot, templates)
@@ -583,7 +583,6 @@ class CounterattackService:
                 merged = {record.attack: record for record in records}
                 merged.update((record.attack, record) for record in fresh)
                 collected[index][:] = sorted(merged.values(), key=lambda record: record.rank)
-                cached_attacks[index].difference_update(record.attack for record in fresh)
                 if fresh:
                     await self._db_work(state, self._write, state, context, metadata, fresh)
 

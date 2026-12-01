@@ -18,11 +18,11 @@ async def query_counterattack(task, available, defend, multi=False, account_data
         safe_errors = ()
         try:
             from .arena_training import build_snapshot, TrainingError
-            from .arena_mzq_service import RecommendationError
+            from .arena_mzq_service import RecommendationError, REPEAT_COUNT
             safe_errors = (TrainingError, RecommendationError)
             from .arena_mzq import get_attack, get_multi_attack
             snapshot = build_snapshot(account_data, available)
-            task._log("查询来源：mzq（角色满练；Rank、深域及精通按账号；保留自动五星；敌方满练；EX沿用模拟器配置；10次至少8胜）")
+            task._log(f"查询来源：mzq（角色满练；Rank、深域及精通按账号；保留自动五星；敌方满练；EX沿用模拟器配置；仅推荐{REPEAT_COUNT}次模拟全胜阵容）")
             result = await (get_multi_attack(available, defend, snapshot) if multi
                             else get_attack(available, defend, snapshot))
             if result:
