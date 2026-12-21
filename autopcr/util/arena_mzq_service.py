@@ -27,7 +27,7 @@ from .arena_training import (TrainingError, ActualArenaQueryResult,
                              actual_player, assert_formal_units, validate_template)
 
 log = logging.getLogger(__name__)
-VALIDATION_VERSION = 5
+VALIDATION_VERSION = 6
 BATTLE_TTL = 7 * 86400
 TEMPLATE_TTL = 300
 REPEAT_COUNT = 10
@@ -259,15 +259,15 @@ class CounterattackService:
             PRIMARY KEY(context, defend, attack, training))""")
         return conn
 
-    def _read(self, context, defend, available, ttl, training_key, teams=None):
+    def _read(self, context, defend, available, template_ids, ttl, training_key, teams=None):
         now = time.time()
-        records = []
+        records, missing = [], set()
         query = """SELECT payload,completed_at,attack,metadata,training FROM simulations_v5
                    WHERE context=? AND defend=? AND completed_at BETWEEN ? AND ?"""
         args = [context, json.dumps(defend), now - ttl, now]
         if teams is not None:
             if not teams:
-                return []
+                return [], missing
             query += " AND attack IN (" + ",".join("?" for _ in teams) + ")"
             args.extend(json.dumps(team) for team in teams)
         with closing(self._connect()) as conn:
@@ -275,7 +275,14 @@ class CounterattackService:
         for payload, timestamp, attack_key, metadata, training in rows:
             try:
                 attack = tuple(json.loads(attack_key))
-                if not valid_team(attack, available) or training_key(attack) != training:
+                if not valid_team(attack, available):
+                    continue
+                # An owned team omitted from a different account's warmup may still
+                # have a reusable record. Never count it before checking training.
+                if not template_ids.issuperset(attack):
+                    missing.update(attack)
+                    continue
+                if training_key(attack) != training:
                     continue
                 data = json.loads(payload)
                 if (tuple(data["attack"]) != attack or tuple(data["defend"]) != tuple(defend)
@@ -289,7 +296,7 @@ class CounterattackService:
                 records.append(record)
             except (ValueError, TypeError, KeyError, IndexError, RecommendationError):
                 log.warning("忽略损坏的回刺缓存记录")
-        return sorted(records, key=lambda record: record.rank)
+        return sorted(records, key=lambda record: record.rank), missing - template_ids
 
     def _write(self, state, context, metadata, records, training_key):
         with closing(self._connect()) as conn:
@@ -447,7 +454,7 @@ class CounterattackService:
             raise RecommendationError("模拟协议：顶层响应数量与请求不一致")
         return data
 
-    async def _warm_templates(self, session, endpoint, state, context, required, defend):
+    async def _warm_templates(self, session, endpoint, state, context, required, defend, check_template):
         """Only completed, validated templates are shared; each caller owns its HTTP work."""
         from ..jjc_server.simulation_config import build_battle_request
         async with self._template_lock:
@@ -472,32 +479,32 @@ class CounterattackService:
                 requests.append(request)
             started = time.monotonic()
             obtained = {}
-            try:
-                for start in range(0, len(requests), 64):
-                    batch = requests[start:start + 64]
-                    data = await self._post(session, endpoint, state, batch)
-                    for request, item in zip(batch, data):
-                        if not isinstance(item, dict) or item.get('Success') is not True:
-                            raise TrainingError('满练预热：候选未成功完成')
-                        for field in ('PlayerList', 'EnemyList'):
-                            rows = item.get(field)
-                            expected = {row['unitId'] for row in request[field]}
-                            if (not isinstance(rows, list) or len(rows) != 5
-                                    or any(not isinstance(row, dict) for row in rows)
-                                    or {row.get('unitId') for row in rows} != expected):
-                                raise TrainingError('满练预热：返回角色ID或数量不一致')
-                            for row in rows:
-                                template = validate_template(row)
-                                uid = template['unitId']
-                                if uid in obtained and obtained[uid] != template:
-                                    raise TrainingError('满练预热：同一角色返回不一致的模板')
-                                obtained[uid] = template
-                state.check()
-                stamp = time.monotonic()
-                self._templates.update({(context, uid): (stamp, template) for uid, template in obtained.items()})
-            except TrainingError:
-                self._templates.clear()
-                raise
+            for start in range(0, len(requests), 64):
+                batch = requests[start:start + 64]
+                data = await self._post(session, endpoint, state, batch)
+                for request, item in zip(batch, data):
+                    if not isinstance(item, dict) or item.get('Success') is not True:
+                        raise TrainingError('满练预热：候选未成功完成')
+                    for field in ('PlayerList', 'EnemyList'):
+                        rows = item.get(field)
+                        expected = {row['unitId'] for row in request[field]}
+                        if (not isinstance(rows, list) or len(rows) != 5
+                                or any(not isinstance(row, dict) for row in rows)
+                                or {row.get('unitId') for row in rows} != expected):
+                            raise TrainingError('满练预热：返回角色ID或数量不一致')
+                        for row in rows:
+                            template = validate_template(row)
+                            uid = template['unitId']
+                            if uid in obtained and obtained[uid] != template:
+                                raise TrainingError('满练预热：同一角色返回不一致的模板')
+                            obtained[uid] = template
+            state.check()
+            # Publish only after every template passes both protocol and local
+            # training checks. A rejected batch leaves other accounts' entries intact.
+            for template in obtained.values():
+                check_template(template)
+            stamp = time.monotonic()
+            self._templates.update({(context, uid): (stamp, template) for uid, template in obtained.items()})
             log.info('回刺满练模板预热：%d项，%d个HTTP批次，%.3f秒', len(requests),
                      (len(requests) + 63) // 64, time.monotonic() - started)
             # Published templates are read-only. _battle_request copies only the

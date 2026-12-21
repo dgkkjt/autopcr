@@ -29,6 +29,7 @@ class Simulation:
         self.metadata = {}
         self.templates = {}
         self._training = {}
+        self.missing_templates = {}
 
     async def prepare(self, session, on_cold):
         if not self.snapshot:
@@ -64,11 +65,7 @@ class Simulation:
             required.intersection_update(ready)
         else:
             on_cold()
-        try:
-            await self._ensure_templates(session, required, self.targets[0])
-        except TrainingError:
-            self.invalidate()
-            raise
+        await self._ensure_templates(session, required, self.targets[0])
         common = dict(region=2, model=self.model, endpoint_digest=digest(self.endpoint),
                       parameters=params, validation=VALIDATION_VERSION, profile=self.profile,
                       engine_data=self.identity,
@@ -81,23 +78,39 @@ class Simulation:
             self.contexts[target] = hashlib.sha256(raw).hexdigest()
             await self.read(target)
 
+    async def complete_cache(self, session):
+        """Recheck only the affected defenses after one combined template request."""
+        required = set().union(*self.missing_templates.values(), *self.targets)
+        await self._ensure_templates(session, required, self.targets[0])
+        self.check_current()
+        pending, self.missing_templates = self.missing_templates, {}
+        for target in pending:
+            await self.read(target)
+
+    def _check_template(self, t):
+        uid = t['unitId']
+        if uid in self.templates and self.templates[uid] != t:
+            self.invalidate()
+            raise TrainingError('模拟期间满练模板已变化，请重新查询')
+        db = self.database
+        slots = db.equip_max_rank_equip_slot
+        if (t['level'] < db.team_max_level or t['rank'] < db.equip_max_rank
+                or (t['rank'] == db.equip_max_rank and
+                    any(enabled and level < 0 for enabled, level in zip(slots, t['equipLevel'])))
+                or 0 < t['uniqueEqLv'] < db.unique_equipment_max_level.get(1, 0)
+                or 0 < t['uniqueEq2Lv'] < db.unique_equipment_max_level.get(2, 0)):
+            raise TrainingError('模拟器满练模板落后于本地练度上限，不能沿用旧战绩')
+
     async def _ensure_templates(self, session, required, target):
         if required.issubset(self.templates):
             return
         fresh = await self.service._warm_templates(session, self.endpoint, self.state,
-                                                   self.template_key, required, target)
-        db = self.database
-        slots = db.equip_max_rank_equip_slot
-        for uid, t in fresh.items():
-            if uid in self.templates and self.templates[uid] != t:
+                                                   self.template_key, required, target, self._check_template)
+        # A concurrent request may have refreshed a previously used template.
+        for uid in self.templates.keys() & fresh.keys():
+            if self.templates[uid] != fresh[uid]:
                 self.invalidate()
                 raise TrainingError('模拟期间满练模板已变化，请重新查询')
-            if (t['level'] < db.team_max_level or t['rank'] < db.equip_max_rank
-                    or (t['rank'] == db.equip_max_rank and
-                        any(enabled and level < 0 for enabled, level in zip(slots, t['equipLevel'])))
-                    or 0 < t['uniqueEqLv'] < db.unique_equipment_max_level.get(1, 0)
-                    or 0 < t['uniqueEq2Lv'] < db.unique_equipment_max_level.get(2, 0)):
-                raise TrainingError('模拟器满练模板落后于本地练度上限，不能沿用旧战绩')
         self.templates.update(fresh)
 
     def training_key(self, attack):
@@ -123,9 +136,11 @@ class Simulation:
 
     async def read(self, target, teams=None):
         try:
-            rows = await self.service._db_work(self.state, self.service._read, self.contexts[target],
-                                               target, self.available.intersection(self.templates),
-                                               BATTLE_TTL, self.training_key, teams)
+            rows, missing = await self.service._db_work(
+                self.state, self.service._read, self.contexts[target], target, self.available,
+                frozenset(self.templates), BATTLE_TTL, self.training_key, teams)
+            if missing:
+                self.missing_templates[target] = missing
         except (OSError, sqlite3.Error):
             self.warnings.add('本地模拟缓存读取失败，尝试重新模拟')
             return
@@ -144,7 +159,7 @@ class Simulation:
         try:
             prior = await svc._db_work(self.state, svc._simulation_candidates, target, self.available,
                                        frozenset(self.records[target]))
-        except (OSError, sqlite3.Error):
+        except Exception:
             self.warnings.add('历史模拟候选读取失败')
             prior = []
         candidates = history[0]

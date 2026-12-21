@@ -84,7 +84,11 @@ def progression_payload(data, database):
             level = integer(getattr(item, f'slot_level_{slot}'), '职能槽位等级')
             enhance = integer(getattr(item, f'enhance_level_{slot}'), '职能强化等级', -1)
             if level > 0 and enhance >= 0:
-                roles[str(role * 100 + slot)] = {'Item1': level, 'Item2': enhance}
+                mastery = database.unit_role_mastery_id.get(role, {}).get(slot)
+                if mastery is None:
+                    raise TrainingError(f'账号练度：职能{role}的槽位{slot}缺少精通映射')
+                mastery_id = integer(mastery.mastery_id, '职能精通ID', 1)
+                roles[str(mastery_id)] = {'Item1': level, 'Item2': enhance}
     return {'TalentSkillLevels': talents, 'TalentSkillNodeLevels': nodes,
             'MasterSkillNodeLevels': master, 'RoleMastery': roles}
 

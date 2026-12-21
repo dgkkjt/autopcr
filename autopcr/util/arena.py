@@ -11,7 +11,7 @@ from random import choices, random
 
 from ..model.custom import ArenaQueryType, ArenaQueryUnit, ArenaRegion, ArenaQueryResponse
 from . import aiorequests, pcrdapi
-from .arena_store import DAY, ArenaStore, Job, valid_ids
+from .arena_store import ArenaStore, Job, valid_ids
 from .arena_support import valid_team
 from .arena_training import ActualArenaQueryResult
 
@@ -63,7 +63,7 @@ class ArenaQuery:
         self.pending = {}
         self.waiters = {}
         self.reads = {}
-        self.full_refresh = OrderedDict()
+        self.retry_after = OrderedDict()
 
     _endpoint = 'https://api.pcrdfans.com/x/v1/search'
     _headers = {
@@ -118,15 +118,36 @@ class ArenaQuery:
                 raise ValueError(f'PCRDFans 返回错误码 {response.code}')
             return response.data
 
+    def _defer(self, defense, region, seconds, *, saved=False, warning=''):
+        # This is a request cooldown, independent of the five-day public row TTL.
+        key = defense, region
+        self.retry_after[key] = time.monotonic() + seconds, saved, warning
+        self.retry_after.move_to_end(key)
+        if len(self.retry_after) > 1024:
+            self.retry_after.popitem(last=False)
+
+    async def _refresh(self, defense, region, warnings, *, has_rows=False):
+        until, saved, warning = self.retry_after.get((defense, region), (0, False, ''))
+        if time.monotonic() < until and (not saved or has_rows):
+            if warning:
+                warnings.add(warning)
+            return []
+        return await self.query(defense, region, warnings)
+
     async def _online(self, defense, region):
         try:
             data = await self.do_query(list(defense), region)
         except Exception as exc:
             log.warning('PCRDFans 联网查询失败 (%s)', type(exc).__name__)
-            return [], 'PCRDFans 联网查询失败（' + type(exc).__name__ + '）'
+            warning = 'PCRDFans 联网查询失败（' + type(exc).__name__ + '）'
+            self._defer(defense, region, 30, warning=warning)
+            return [], warning
         now = int(time.time())
         jobs = {}
         if not data or not data.result:
+            # A queued request skipped after its last waiter left was never sent.
+            if data is not None or self.waiters.get((defense, region)) != 0:
+                self._defer(defense, region, 15 * 60)
             return [], ''
         partial = data.page.hasMore or data.page.page != 1
         for item in data.result:
@@ -148,12 +169,8 @@ class ArenaQuery:
         except Exception as exc:
             log.warning('PCRDFans 缓存写入失败 (%s)', type(exc).__name__)
             return values, 'PCRDFans 写入缓存失败，已保留在线作业'
-        if not merge:
-            key = defense, region
-            self.full_refresh[key] = time.monotonic() + 5 * DAY
-            self.full_refresh.move_to_end(key)
-            if len(self.full_refresh) > 1024:
-                self.full_refresh.popitem(last=False)
+        if len(defense) == 5:
+            self._defer(defense, region, 3600 if partial else 6 * 3600, saved=True)
         return values, ''
 
     async def query(self, defense, region, warnings):
@@ -197,8 +214,8 @@ class ArenaQuery:
             task.add_done_callback(done)
         return await asyncio.shield(task)
 
-    async def frequent(self):
-        return await self._shared_read('frequent', self.store.frequent)
+    async def frequent(self, limit=100):
+        return await self._shared_read(('frequent', limit), lambda: self.store.frequent(limit))
 
     async def _read(self, target, region, warnings, **opts):
         try:
@@ -240,7 +257,7 @@ class ArenaQuery:
             accept(jobs or [])
             online = []
             if not jobs:
-                online = await self.query(target, region, warnings)
+                online = await self._refresh(target, region, warnings)
                 accept(online)
             if not output and db_available:
                 others = tuple(r for r in REGIONS[region] if r != 1)
@@ -253,8 +270,8 @@ class ArenaQuery:
                         break
             # Recent individual rows may have come from an incomplete four-unit
             # search. Refresh once if even historical rows have no usable attack.
-            if jobs and not output and self.full_refresh.get((target, region), 0) <= time.monotonic():
-                accept(await self.query(target, region, warnings))
+            if jobs and not output:
+                accept(await self._refresh(target, region, warnings, has_rows=True))
             if output:
                 return
             if jobs or online:
@@ -268,7 +285,7 @@ class ArenaQuery:
             subset = set(four)
             count = sum(any(subset.issubset(actual) for actual in variants) for variants in by_attack.values())
             if count < 10:
-                accept(await self.query(four, region, warnings))
+                accept(await self._refresh(four, region, warnings))
         if not output:
             warnings.add('PCRDFans 未取得账号可用作业')
 
@@ -300,9 +317,12 @@ class ArenaQuery:
                 if actual != target:
                     def names(units):
                         return ' '.join(db.get_unit_name(uid) for uid in sorted(units)) or '未知'
-                    lines.append(f"  | 近似解，原防守【{names(actual - target)}】→ 当前【{names(target - actual)}】")
+                    source = ('来源近似作业，已针对当前防守模拟全胜'
+                              if team.query_type == ArenaQueryType.MZQ else '近似解')
+                    lines.append(f"  | {source}，原防守【{names(actual - target)}】→ 当前【{names(target - actual)}】")
             lines.extend('  | ' + note for note in getattr(team, '_notes', ()))
-            lines.extend(f"  | {c.date} {c.msg.strip()}" for c in (team.comment or [])[:3] if c.msg.strip())
+            lines.extend("  | " + f"{c.date} {c.msg.strip()}".strip()
+                         for c in (team.comment or [])[:3] if c.msg.strip())
         return '\n'.join(lines)
 
 

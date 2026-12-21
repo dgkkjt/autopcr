@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import (Column, Index, Integer, MetaData, String, Table, Text, URL,
                         and_, delete, func, insert, inspect, select, text)
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -41,8 +41,9 @@ def team_key(ids):
 
 
 def valid_ids(ids):
-    return (len(ids) == 5 and len(set(ids)) == 5
-            and all(type(uid) is int and 100000 <= uid <= 999999 for uid in ids))
+    return (isinstance(ids, (tuple, list)) and len(ids) == 5
+            and all(type(uid) is int and 100000 <= uid <= 999999 for uid in ids)
+            and len(set(ids)) == 5)
 
 
 def decode(key):
@@ -87,6 +88,9 @@ class ArenaStore:
                 if not conn.scalar(text('SELECT has_table_privilege(:name, :permission)'),
                                    dict(name=table.name, permission=permission)):
                     log.warning("PCRDFans %s 缺少 %s 权限", table.name, permission)
+        # PostgreSQL accepts UPDATE on any one column for SELECT ... FOR UPDATE.
+        if not conn.scalar(text("SELECT has_any_column_privilege(:name, 'UPDATE')"), dict(name=groups.name)):
+            log.warning("PCRDFans %s 缺少行锁所需的 UPDATE 权限", groups.name)
         key = next(c for c in inspector.get_columns(groups.name) if c['name'] == 'id')
         if not (key.get('identity') or key.get('default')):
             log.warning("PCRDFans 共享表未设置 ID 自动生成，无法写入新组")
@@ -142,6 +146,10 @@ class ArenaStore:
         try:
             async with engine.begin() as conn:
                 yield conn
+        except PoolTimeout:
+            if self.url:
+                self._retry_at = max(self._retry_at, time.monotonic() + 2)
+            raise
         except (OSError, asyncio.TimeoutError, InterfaceError, OperationalError):
             if self.url:
                 self._retry_at = time.monotonic() + 15
@@ -187,15 +195,17 @@ class ArenaStore:
 
     async def frequent(self, limit=100):
         query = (select(rows.c.attackers).where(rows.c.timestamp >= int(time.time()) - 30 * DAY)
-                 .group_by(rows.c.attackers).order_by(func.count().desc(), rows.c.attackers).limit(limit))
+                 .group_by(rows.c.attackers)
+                 .order_by((func.sum(rows.c.up) >= func.sum(rows.c.down)).desc(),
+                           func.count().desc(), rows.c.attackers).limit(limit))
         async with self._connection() as conn:
-            return [decode(k) for k in (await conn.scalars(query)) if decode(k)]
+            return [team for key in await conn.scalars(query) if (team := decode(key))]
 
     async def save(self, jobs, region, *, merge):
         batches = {}
         for job in jobs:
-            enemy, attack = team_key(job.defense), team_key(job.attack)
             if valid_ids(job.defense) and valid_ids(job.attack) and min(job.up, job.down) >= 0:
+                enemy, attack = team_key(job.defense), team_key(job.attack)
                 batches.setdefault(enemy, {})[attack] = job
             else:
                 merge = True

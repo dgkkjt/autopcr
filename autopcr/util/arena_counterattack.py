@@ -40,6 +40,8 @@ class JointSearch:
         self.completed = set()
         self.history = []
         self.frequent = []
+        self.frequent_budget = 4.0
+        self.expanded = False
         self.tasks = []
         self.changed = asyncio.Event()
         self.winning_plans = []
@@ -67,12 +69,15 @@ class JointSearch:
         except Exception:
             self.warnings.add('高胜率历史阵容读取失败')
 
-    async def load_frequent(self):
+    async def load_frequent(self, limit=100):
+        start = time.monotonic()
         try:
-            budget = min(4, self.sim.state.deadline - time.monotonic())
-            self.frequent = await asyncio.wait_for(self.source.frequent(), budget)
+            budget = min(self.frequent_budget, self.sim.state.deadline - start)
+            self.frequent = await asyncio.wait_for(self.source.frequent(limit), budget)
         except Exception:
             self.warnings.add('PCRDFans 高频阵容读取失败')
+        finally:
+            self.frequent_budget -= time.monotonic() - start
 
     def candidates(self, target, fallback):
         records = self.sim.recent(target)
@@ -113,6 +118,19 @@ class JointSearch:
             return []
         if len(self.targets) == 1:
             return select_teams(groups, self.targets, self.slots, self.sim.available)
+        plans = await self.combine(groups, fallback)
+        # Only expand the public list when an actual slot cannot be filled.
+        if (not self.expanded and self.frequent_budget > 0 and len(self.frequent) >= 100
+                and len(plans) < self.requested
+                and (len(self.targets) == 2 or fallback) and time.monotonic() < self.sim.state.deadline
+                and (not plans or any(t.query_type == ArenaQueryType.PLACEHOLDER for t in plans[0]))):
+            self.expanded = True
+            await self.load_frequent(500)
+            if len(self.frequent) > 100:
+                plans = await self.combine(groups, fallback)
+        return plans
+
+    async def combine(self, groups, fallback):
         fill = [(team, '近期高胜率历史阵容') for team in self.history]
         fill.extend((team, '近期 PCRDFans 高频阵容') for team in self.frequent)
         blocked = {}
@@ -140,7 +158,6 @@ class JointSearch:
         seen = set(self.sim.records[target]).union(tried)
         if supplement:
             # One extra batch only, once both targeted sources have finished.
-            self.supplemented.add(target)
             ranked, limit = self.history, BATCH
         else:
             jobs = sorted(self.jobs[target], key=lambda ids: -self.jobs[target][ids]._score)
@@ -164,9 +181,26 @@ class JointSearch:
                 break
         return result
 
+    async def propose(self, target):
+        try:
+            candidates = await self.sim.propose(target)
+            self.sim.state.check()
+            return candidates
+        except Exception as exc:
+            # The internal deadline can expire before wait_for cancels this search.
+            # A failed suggestion task must not discard already published jobs.
+            if time.monotonic() >= self.sim.state.deadline:
+                self.failed.add(target)
+                self.warnings.add('候选阶段超时，保留已完成战绩，该队仅允许精确作业回退')
+            else:
+                self.warnings.add('候选生成失败，继续使用已取得的作业（' + reason(exc) + '）')
+            return ()
+
     async def simulate(self, session, target, teams):
         try:
             await self.sim.batch(session, target, teams)
+            if target in self.supplemented:
+                self.completed.add(target)
         except Exception as exc:
             self.failed.add(target)
             self.warnings.add('模拟未完成（' + reason(exc) + '），该队仅允许精确作业回退')
@@ -192,6 +226,18 @@ class JointSearch:
                     filler_task = self.start(self.load_frequent())
                 try:
                     await sim.prepare(session, start_public)
+                    if sim.missing_templates:
+                        if await self.enough_winners():
+                            return
+                        # A quick cache hit needs no public query. If template
+                        # warmup stalls, leave time to fetch an exact fallback.
+                        remaining = min(self.pcr_deadline, sim.state.deadline) - time.monotonic()
+                        delay = max(0, min(1, remaining / 2))
+                        backup = asyncio.get_running_loop().call_later(delay, start_public)
+                        try:
+                            await sim.complete_cache(session)
+                        finally:
+                            backup.cancel()
                 except Exception as exc:
                     self.failed.update(self.targets)
                     self.warnings.add('模拟器不可用（' + reason(exc) + '），仅允许精确作业回退')
@@ -212,7 +258,7 @@ class JointSearch:
                 order = missing + [d for d in self.targets if d not in missing]
                 for d in order:
                     if d not in self.failed:
-                        models[d] = self.start(sim.propose(d))
+                        models[d] = self.start(self.propose(d))
                 while True:
                     self.changed.clear()
                     if await self.enough_winners():
@@ -221,28 +267,34 @@ class JointSearch:
                         r.wins == REPEAT_COUNT for r in sim.recent(d).values())}
                     busy = False
                     for d, model in models.items():
-                        if d in self.failed:
+                        if d in self.failed or d in self.completed:
                             continue
                         if d in active and not active[d].done():
                             busy = True
                             continue
-                        if d not in unresolved and any(t in active and not active[t].done() for t in unresolved):
-                            continue
                         pool = model.result() if model.done() else ()
                         ready = model.done() and public[d].done()
                         teams = self.next_batch(d, pool)
-                        if not teams and ready and d not in self.supplemented:
+                        supplement = ready and not teams
+                        if supplement:
                             if history is None:
                                 history = self.start(self.load_history())
-                            if history.done():
-                                teams = self.next_batch(d, pool, supplement=True)
-                        if teams:
-                            self.completed.discard(d)
-                            self.attempted[d].update(teams)
-                            active[d] = self.start(self.simulate(session, d, teams))
-                            busy = True
-                        elif ready and d in self.supplemented:
-                            self.completed.add(d)
+                            if not history.done():
+                                continue
+                            teams = self.next_batch(d, pool, supplement=True)
+                            if not teams:
+                                self.completed.add(d)
+                                continue
+                        if not teams:
+                            continue
+                        # Defer new work only. Completion must never wait for a slower slot.
+                        if d not in unresolved and any(t in active and not active[t].done() for t in unresolved):
+                            continue
+                        if supplement:
+                            self.supplemented.add(d)
+                        self.attempted[d].update(teams)
+                        active[d] = self.start(self.simulate(session, d, teams))
+                        busy = True
                     if not busy and all(t.done() for t in self.tasks):
                         return
                     await self.changed.wait()
@@ -250,6 +302,27 @@ class JointSearch:
                 for task in self.tasks:
                     task.cancel()
                 await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def references(self, target):
+        """Rank display-only entries without changing the public fallback scores."""
+        records = self.sim.recent(target)
+        ranked = [(REPEAT_COUNT, r) for r in self.candidates(target, False)]
+        for ids, job in self.jobs[target].items():
+            record = records.get(ids)
+            if record and record.wins == REPEAT_COUNT:
+                continue
+            entry = copy(job)
+            priority = 0  # Unverified jobs come before known zero-win entries.
+            if record:
+                entry._notes = (f'模拟 {record.wins}胜/{REPEAT_COUNT}局，仅供参考',)
+                priority = record.wins or -1
+            ranked.append((priority, entry))
+        for ids, record in records.items():
+            if ids not in self.jobs[target] and 8 <= record.wins < REPEAT_COUNT:
+                entry = record.result(self.sim.snapshot, ids in self.sim.cached[target], self.sim.units)
+                ranked.append((record.wins, entry))
+        ranked.sort(key=lambda pair: (pair[0], pair[1]._score), reverse=True)
+        return [entry for _, entry in ranked[:8]]
 
     async def finish(self, task):
         if self.sim.contexts:
@@ -259,27 +332,15 @@ class JointSearch:
             if rejected:
                 slot = self.slots[i] if i < len(self.slots) else i + 1
                 task._log(f'防守第{slot}队：已排除 {len(rejected)} 支模拟 0胜/10局的作业')
+        plans = self.winning_plans or await self.select() or await self.select(fallback=True)
         for warning in sorted(self.warnings):
             task._log(warning)
-        plans = self.winning_plans or await self.select() or await self.select(fallback=True)
         if not plans:
             for i, d in enumerate(self.targets):
-                results = self.candidates(d, False)
-                records = self.sim.recent(d)
-                for ids, job in self.jobs[d].items():
-                    record = records.get(ids)
-                    if record and record.wins == REPEAT_COUNT:
-                        continue
-                    entry = copy(job)
-                    if record:
-                        entry._notes = (f'模拟 {record.wins}胜/{REPEAT_COUNT}局，仅供参考',)
-                    results.append(entry)
-                for ids, record in records.items():
-                    if ids not in self.jobs[d] and 8 <= record.wins < REPEAT_COUNT:
-                        results.append(record.result(self.sim.snapshot, ids in self.sim.cached[d], self.sim.units))
+                results = self.references(d)
                 if results:
                     label = f'防守第{self.slots[i]}队' if i < len(self.slots) else f'防守候选 {i+1}'
-                    task._log(label + '（仅供参考）\n' + self.source.str_result(results[:8]))
+                    task._log(label + '（仅供参考）\n' + self.source.str_result(results))
             raise AbortError("本次搜索未找到可提交的完整方案，未自动编队")
         for plan in plans:
             for entry in plan:
