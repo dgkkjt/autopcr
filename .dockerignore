@@ -1,3 +1,16 @@
 .vscode/
 .github/
 .dockerignore
+.git/
+.env
+.env.*
+!.env.example
+.venv/
+.pixi/
+**/__pycache__/
+*.log
+cache/
+log/
+result/
+tests/
+autopcr/http_server/config/*.json

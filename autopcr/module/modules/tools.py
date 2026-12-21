@@ -13,7 +13,7 @@ from ...core.apiclient import apiclient
 from ...model.error import *
 from ...db.database import db
 from ...model.enums import *
-from ...util.arena import instance as ArenaQuery
+from ...util.arena import ArenaQuery
 from ...util.arena_support import DefenseTeams
 import random
 import itertools
@@ -501,7 +501,7 @@ class Arena(Module):
 
     async def choose_best_team(self, team: Union[List[ArenaQueryResult], List[List[ArenaQueryResult]]], rank_id: List[int], client: pcrclient) -> int: ...
 
-    async def update_deck(self, units: Union[List[ArenaQueryResult], ArenaQueryResult], client: pcrclient): ...
+    async def update_deck(self, units: Union[List[ArenaQueryResult], ArenaQueryResult], client: pcrclient, defenses): ...
 
     async def get_rank_info(self, client: pcrclient, rank: int) -> Union[RankingSearchOpponent, GrandArenaSearchOpponent]: ...
 
@@ -577,7 +577,7 @@ class Arena(Module):
 
 
     async def do_task(self, client: pcrclient):
-        available = frozenset(unit_id for unit_id, unit in client.data.unit.items() if unit.promotion_level >= 7)
+        available = frozenset(unit_id for unit_id, unit in client.data.unit.items() if (unit.promotion_level or 0) >= 7)
 
         defend = await self.get_defend(client)
         attack = await self.get_attack_team(defend, available, client.data)
@@ -594,7 +594,7 @@ class Arena(Module):
         self._log('\n'.join([defend_str, "-------", attack_str]))
         if 0 <= best_team_id < len(attack):
             self._log(f"选择第{best_team_id + 1}支队伍作为进攻方队伍")
-            await self.update_deck(attack[best_team_id], client)
+            await self.update_deck(attack[best_team_id], client, defend)
         else:
             self._warn(f"队伍只有{len(attack)}支，无法选择第{best_team_id + 1}支队伍作为进攻方队伍")
 
@@ -604,7 +604,6 @@ class Arena(Module):
 @default(True)
 @inttype("opponent_jjc_attack_team_id", "选择阵容", 1, [i for i in range(1, 10)])
 @inttype("opponent_jjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
-@singlechoice("opponent_jjc_query_source", "查询来源", "mzq", ["mzq", "PCRDFans"])
 class jjc_back(Arena):
 
     def target_rank(self) -> int:
@@ -629,9 +628,9 @@ class jjc_back(Arena):
         id = int(self.get_config("opponent_jjc_attack_team_id")) - 1
         return id
 
-    async def update_deck(self, units: ArenaQueryResult, client: pcrclient):
+    async def update_deck(self, units: ArenaQueryResult, client: pcrclient, defenses):
         from ...util.arena_deck import update_counterattack_deck
-        await update_counterattack_deck(self, client, units, pjjc=False)
+        await update_counterattack_deck(self, client, units, pjjc=False, defenses=defenses)
 
     async def get_rank_info(self, client: pcrclient, rank: int) -> RankingSearchOpponent: 
         for page in range(1, 6):
@@ -670,7 +669,6 @@ class jjc_back(Arena):
 @default(True)
 @inttype("opponent_pjjc_attack_team_id", "选择阵容", 1, [i for i in range(1, 10)])
 @inttype("opponent_pjjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
-@singlechoice("opponent_pjjc_query_source", "查询来源", "mzq", ["mzq", "PCRDFans"])
 class pjjc_back(Arena):
     def target_rank(self) -> int:
         return self.get_config("opponent_pjjc_rank")
@@ -699,9 +697,9 @@ class pjjc_back(Arena):
         id = int(self.get_config("opponent_pjjc_attack_team_id")) - 1
         return id
 
-    async def update_deck(self, units: List[ArenaQueryResult], client: pcrclient):
+    async def update_deck(self, units: List[ArenaQueryResult], client: pcrclient, defenses):
         from ...util.arena_deck import update_counterattack_deck
-        await update_counterattack_deck(self, client, units, pjjc=True)
+        await update_counterattack_deck(self, client, units, pjjc=True, defenses=defenses)
 
     async def get_rank_info(self, client: pcrclient, rank: int) -> GrandArenaSearchOpponent:
         for page in range(1, 6):
@@ -751,8 +749,7 @@ class pjjc_back(Arena):
 
     async def get_defend_from_histroy_detail(self, history_detail: GrandArenaHistoryDetailInfo) -> List[List[int]]:
         ret = self._visible_defenses(history_detail.vs_user_grand_arena_deck)
-        self.save_cache(str(history_detail.vs_user_viewer_id), list(ret))
-        self.save_cache(str(history_detail.vs_user_viewer_id) + ':slots', list(ret.slots))
+        self.save_cache(str(history_detail.vs_user_viewer_id), {'teams': list(ret), 'slots': list(ret.slots)})
         return ret
 
     async def get_attack_team(self, defen: List[List[int]], available_unit=None, account_data=None) -> List[List[ArenaQueryResult]]:

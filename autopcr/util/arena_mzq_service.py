@@ -20,13 +20,16 @@ from threading import Event
 import aiohttp
 
 from ..constants import CACHE_DIR, DATA_DIR
-from ..model.custom import ArenaQueryComment, ArenaQueryResult, ArenaQueryType, ArenaQueryUnit
-from .arena_support import top_combinations, valid_team
-from .arena_training import (TrainingError, TrainingSnapshot, ActualArenaQueryResult,
-                             actual_player, assert_formal_units, validate_template, digest as training_digest)
+from ..model.custom import ArenaQueryComment, ArenaQueryType, ArenaQueryUnit
+from .arena_support import valid_team
+from .arena import simulation_score
+from .arena_training import (TrainingError, ActualArenaQueryResult,
+                             actual_player, assert_formal_units, validate_template)
 
 log = logging.getLogger(__name__)
-VALIDATION_VERSION = 3
+VALIDATION_VERSION = 5
+BATTLE_TTL = 7 * 86400
+TEMPLATE_TTL = 300
 REPEAT_COUNT = 10
 
 
@@ -74,16 +77,13 @@ class Recommendation:
     def rank(self):
         return -self.wins / REPEAT_COUNT, self.mean_win_seconds
 
-    @property
-    def legacy_rank(self):
-        return -(self.wins / REPEAT_COUNT * 10_000_000 - self.mean_win_seconds)
-
-    def result(self, snapshot, cached=False):
+    def result(self, snapshot, cached=False, units=None):
         losses = sum(status == 1 for status, _, _ in self.samples)
         timeouts = sum(status == 2 for status, _, _ in self.samples)
         stamp = datetime.fromtimestamp(self.completed_at).strftime("%Y-%m-%d %H:%M:%S")
+        units = units if units is not None else snapshot.units
         result = ActualArenaQueryResult(
-            atk=[ArenaQueryUnit(id=uid, equip=False, star=snapshot.units[uid]['rarity']) for uid in self.attack],
+            atk=[ArenaQueryUnit(id=uid, equip=False, star=units[uid]['rarity']) for uid in self.attack],
             up=self.wins, down=REPEAT_COUNT - self.wins, query_type=ArenaQueryType.MZQ,
             comment=[ArenaQueryComment(id="mzq", date="", avatar=0, msg=(
                 f"角色满练；Rank、深域及精通按账号；保留自动五星；敌方满练；EX沿用模拟器配置；胜率{self.wins / REPEAT_COUNT:.0%}；"
@@ -91,6 +91,8 @@ class Recommendation:
                 f"{'缓存' if cached else '模拟'}时间：{stamp}"
             ))],
         )
+        result._target = self.defend
+        result._score = simulation_score(self.wins / REPEAT_COUNT, self.mean_win_seconds)
         result._training_snapshot = snapshot
         return result
 
@@ -121,22 +123,6 @@ def validate_response(item, attack, defend, completed_at=None):
                           time.time() if completed_at is None else completed_at)
 
 
-def combine_recommendations(groups, stop=None):
-    durations = {id(record): tuple(frames / 60 for status, frames, _ in record.samples if status == 0)
-                 for group in groups for record in group}
-    legacy = {id(record): record.legacy_rank for group in groups for record in group}
-    def transform(group):
-        ids = [uid for record in group for uid in record.attack]
-        return group if len(ids) == len(set(ids)) else None
-
-    def key(group):
-        wins = [value for record in group for value in durations[id(record)]]
-        return (-len(wins) / (REPEAT_COUNT * len(group)), sum(wins) / len(wins),
-                sum(legacy[id(record)] for record in group))
-
-    return top_combinations(groups, key, 9, stop, transform)
-
-
 class CounterattackService:
     def __init__(self, cache_path=None, model_dir=None, history_path=None,
                  endpoint_provider=None, identity_provider=None):
@@ -153,14 +139,19 @@ class CounterattackService:
         self._http_gate = asyncio.Semaphore(3)
         self._build_locks = weakref.WeakValueDictionary()
         self._unknown_contexts = {}
+        self._last_environment = None
         self._templates = {}
         self._template_lock = asyncio.Lock()
         self._process_id = uuid.uuid4().hex
         self._model = None
         self._model_digest = None
+        self._verified_bundle = None
 
     @staticmethod
     def _endpoint():
+        url = os.getenv('AUTOPCR_JJC_SIMULATOR_URL', '').strip().rstrip('/')
+        if url:
+            return url if url.endswith('/simulate') else url + '/simulate'
         from ..mzq.mzq import instance
         return instance.simulate_url
 
@@ -223,82 +214,154 @@ class CounterattackService:
             required.add("embeddings.npz")
         elif manifest.get("format") != "autopcr_jjc_onnx_v1":
             raise RecommendationError("模型校验：不支持的模型包格式")
+        if set(manifest["files"]) != required:
+            raise RecommendationError("模型校验：模型包文件不匹配")
+        # Re-read the small manifest on every lookup. Re-hash model files only
+        # when the manifest, file identity, size or modification time changes.
+        def signature():
+            stats = [(self.model_dir / name).stat() for name in sorted(required)]
+            return manifest_bytes, tuple((s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stats)
+
+        stamp = signature()
+        if self._verified_bundle and self._verified_bundle[0] == stamp:
+            return self._verified_bundle[1]
         hashes = {}
         for name, expected in manifest["files"].items():
-            if name not in required:
-                raise RecommendationError("模型校验：清单包含未知文件")
             actual = hashlib.sha256((self.model_dir / name).read_bytes()).hexdigest()
             if actual != expected:
                 raise RecommendationError(f"模型校验：{name} SHA256不匹配")
             hashes[name] = actual
-        if set(hashes) != required:
-            raise RecommendationError("模型校验：模型包不完整")
-        return hashlib.sha256(manifest_bytes + json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        if signature() != stamp:
+            raise RecommendationError("模型校验期间文件已变化")
+        digest = hashlib.sha256(manifest_bytes + json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        self._verified_bundle = stamp, digest
+        return digest
 
     def _load_model(self, digest):
         from ..jjc_server.onnx_model_manager import JJCModelManager
         if self._model is None or digest != self._model_digest:
-            self._model = JJCModelManager(self.model_dir / "generator.onnx", self.model_dir / "critic.onnx")
-            self._model_digest = digest
-        self._model.load()
+            model = JJCModelManager(self.model_dir / "generator.onnx", self.model_dir / "critic.onnx")
+            model.load()
+            if self._bundle() != digest:
+                raise RecommendationError("模型加载期间版本已变化")
+            self._model, self._model_digest = model, digest
 
     def _connect(self):
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.cache_path), timeout=1)
         conn.execute("PRAGMA busy_timeout=1000")
-        conn.execute("""CREATE TABLE IF NOT EXISTS recommendations_v3 (
+        # A given attack may have several effective builds, even on the same account.
+        # The roster-wide v4 digest cannot be converted to a team digest.
+        conn.execute("""CREATE TABLE IF NOT EXISTS simulations_v5 (
             context TEXT NOT NULL, defend TEXT NOT NULL, attack TEXT NOT NULL,
+            training TEXT NOT NULL,
             completed_at REAL NOT NULL, payload TEXT NOT NULL, metadata TEXT NOT NULL,
-            PRIMARY KEY(context, defend, attack))""")
+            PRIMARY KEY(context, defend, attack, training))""")
         return conn
 
-    def _read(self, context, defend, available, ttl):
+    def _read(self, context, defend, available, ttl, training_key, teams=None):
         now = time.time()
         records = []
+        query = """SELECT payload,completed_at,attack,metadata,training FROM simulations_v5
+                   WHERE context=? AND defend=? AND completed_at BETWEEN ? AND ?"""
+        args = [context, json.dumps(defend), now - ttl, now]
+        if teams is not None:
+            if not teams:
+                return []
+            query += " AND attack IN (" + ",".join("?" for _ in teams) + ")"
+            args.extend(json.dumps(team) for team in teams)
         with closing(self._connect()) as conn:
-            rows = conn.execute("SELECT payload,completed_at,attack,metadata FROM recommendations_v3 WHERE context=? AND defend=? ORDER BY rowid",
-                                (context, json.dumps(defend))).fetchall()
-        for payload, timestamp, attack_key, metadata in rows:
+            rows = conn.execute(query + " ORDER BY rowid", args).fetchall()
+        for payload, timestamp, attack_key, metadata, training in rows:
             try:
-                if not math.isfinite(timestamp) or not 0 <= now - timestamp <= ttl:
+                attack = tuple(json.loads(attack_key))
+                if not valid_team(attack, available) or training_key(attack) != training:
                     continue
                 data = json.loads(payload)
-                attack = tuple(data["attack"])
-                if (tuple(json.loads(attack_key)) != attack
+                if (tuple(data["attack"]) != attack or tuple(data["defend"]) != tuple(defend)
                         or hashlib.sha256(json.dumps(json.loads(metadata), sort_keys=True).encode()).hexdigest() != context
                         or any(not isinstance(sample, list) or len(sample) != 3 for sample in data['samples'])):
-                    continue
-                if tuple(data["defend"]) != tuple(defend) or not valid_team(attack, available):
                     continue
                 item = dict(Success=True, ResultList=[v[0] for v in data["samples"]],
                             BattleFramesList=[v[1] for v in data["samples"]],
                             CurrentSeedList=[v[2] for v in data["samples"]])
                 record = validate_response(item, attack, defend, timestamp)
-                if record.wins == REPEAT_COUNT:
-                    records.append(record)
+                records.append(record)
             except (ValueError, TypeError, KeyError, IndexError, RecommendationError):
                 log.warning("忽略损坏的回刺缓存记录")
         return sorted(records, key=lambda record: record.rank)
 
-    def _write(self, state, context, metadata, records):
+    def _write(self, state, context, metadata, records, training_key):
         with closing(self._connect()) as conn:
             try:
                 state.check()
                 conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM simulations_v5 WHERE completed_at < ?", (time.time() - BATTLE_TTL,))
                 for record in records:
                     state.check()
                     payload = dict(attack=record.attack, defend=record.defend, samples=record.samples)
-                    conn.execute("""INSERT INTO recommendations_v3 VALUES (?,?,?,?,?,?)
-                        ON CONFLICT(context,defend,attack) DO UPDATE SET
-                        completed_at=excluded.completed_at,payload=excluded.payload,metadata=excluded.metadata""", (
-                        context, json.dumps(record.defend), json.dumps(record.attack), record.completed_at,
-                        json.dumps(payload), json.dumps(metadata, sort_keys=True),
+                    conn.execute("""INSERT INTO simulations_v5 VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(context,defend,attack,training) DO UPDATE SET
+                        completed_at=excluded.completed_at,payload=excluded.payload,metadata=excluded.metadata
+                        WHERE simulations_v5.completed_at <= excluded.completed_at""", (
+                        context, json.dumps(record.defend), json.dumps(record.attack), training_key(record.attack),
+                        record.completed_at, json.dumps(payload), json.dumps(metadata, sort_keys=True),
                     ))
                 state.check()
                 conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
+
+    def _simulation_candidates(self, defend, available, known):
+        """Recall team IDs only. A different build or enemy must be simulated again."""
+        now = time.time()
+        target = set(defend)
+        exact = json.dumps(defend)
+        ranked = {}
+        with closing(self._connect()) as conn:
+            deadline = time.monotonic() + 1
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            if not conn.execute("SELECT 1 FROM simulations_v5 LIMIT 1").fetchone():
+                return []
+            conn.execute("""CREATE INDEX IF NOT EXISTS ix_simulations_v5_defend
+                            ON simulations_v5(defend, completed_at)""")
+            # Scan the compact defense index, never decode every battle payload.
+            defenses = []
+            for key, in conn.execute("SELECT DISTINCT defend FROM simulations_v5"):
+                try:
+                    team = json.loads(key)
+                    if valid_team(team, set(team)) and len(target.intersection(team)) >= 4:
+                        defenses.append(key)
+                except (ValueError, TypeError):
+                    continue
+            for start in range(0, len(defenses), 500):
+                keys = defenses[start:start + 500]
+                placeholders = ','.join('?' for _ in keys)
+                rows = conn.execute(f"""SELECT defend,attack,payload,completed_at FROM simulations_v5
+                    WHERE defend IN ({placeholders}) AND completed_at BETWEEN ? AND ?""",
+                                    (*keys, now - BATTLE_TTL, now))
+                for key, attack, payload, stamp in rows:
+                    try:
+                        ids = tuple(json.loads(attack))
+                        if ids in known or not valid_team(ids, available):
+                            continue
+                        samples = json.loads(payload)['samples']
+                        wins = sum(status == 0 for status, _, _ in samples)
+                        if len(samples) != REPEAT_COUNT or wins < (8 if key == exact else 5):
+                            continue
+                        rank = (key == exact, wins, stamp)
+                        if ids not in ranked or rank > ranked[ids]:
+                            ranked[ids] = rank
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        return sorted(ranked, key=ranked.get, reverse=True)[:10]
+
+    @staticmethod
+    def _owned_filter(available):
+        # Keep the IN list below SQLite's variable limit, accepting numeric IDs only.
+        ids = ",".join(str(uid) for uid in sorted(available) if type(uid) is int) or "NULL"
+        return " AND ".join(f"a.unit_{i} IN ({ids})" for i in range(1, 6))
 
     def _history(self, defend, available):
         if not self.history_path.is_file():
@@ -313,9 +376,7 @@ class CounterattackService:
             if "jjc_teams" not in tables or not result_tables:
                 return [], []
             team_columns = ",".join(f"a.unit_{i}" for i in range(1, 6))
-            # Inputs are integer IDs; literals avoid SQLite's parameter limit.
-            in_list = ",".join(map(str, sorted(available))) or "NULL"
-            owned = " AND ".join(f"a.unit_{i} IN ({in_list})" for i in range(1, 6))
+            owned = self._owned_filter(available)
             union = " UNION ALL ".join(f"SELECT * FROM {name}" for name in result_tables)
             def take_valid(cursor):
                 result = []
@@ -392,9 +453,11 @@ class CounterattackService:
         async with self._template_lock:
             state.check()
             now = time.monotonic()
-            # Also prune obsolete environments so endpoint/profile churn is bounded.
+            if all((context, uid) in self._templates and now - self._templates[context, uid][0] < TEMPLATE_TTL
+                   for uid in required):
+                return {uid: self._templates[context, uid][1] for uid in required}
             self._templates = {key: value for key, value in self._templates.items()
-                               if key[0] == context and now - value[0] < 300}
+                               if key[0] == context and now - value[0] < TEMPLATE_TTL}
             missing = [uid for uid in sorted(required) if (context, uid) not in self._templates]
             requests = []
             for start in range(0, len(missing), 5):
@@ -432,12 +495,14 @@ class CounterattackService:
                 state.check()
                 stamp = time.monotonic()
                 self._templates.update({(context, uid): (stamp, template) for uid, template in obtained.items()})
-            except BaseException:
+            except TrainingError:
                 self._templates.clear()
                 raise
             log.info('回刺满练模板预热：%d项，%d个HTTP批次，%.3f秒', len(requests),
                      (len(requests) + 63) // 64, time.monotonic() - started)
-            return {uid: json.loads(json.dumps(self._templates[(context, uid)][1])) for uid in required}
+            # Published templates are read-only. _battle_request copies only the
+            # ten participating units before applying any account overrides.
+            return {uid: self._templates[(context, uid)][1] for uid in required}
 
     @staticmethod
     def _battle_request(attack, defend, snapshot, templates, units=None):
@@ -462,159 +527,35 @@ class CounterattackService:
             try:
                 record = validate_response(item, attack, defend)
                 assert_formal_units(item, request['PlayerList'], request['EnemyList'])
-                if record.wins == REPEAT_COUNT:
-                    records.append(record)
+                records.append(record)
             except (RecommendationError, TrainingError) as error:
                 errors.append(str(error))
         return records, errors
 
-    async def query(self, available, defends, snapshot=None):
-        if not isinstance(snapshot, TrainingSnapshot):
-            raise RecommendationError('账号练度：缺少本次查询的不可变练度快照')
-        available = frozenset(available)
-        if any(type(uid) is not int or uid <= 0 for uid in available):
-            raise RecommendationError("角色输入：角色池包含非法ID")
-        available = available.intersection(snapshot.units)
-        if len(available) < 5:
-            raise RecommendationError('账号练度：可用角色不足5人')
-        defends = [tuple(sorted(defend)) for defend in defends]
-        if not 1 <= len(defends) <= 3 or any(not valid_team(d, set(d)) for d in defends):
-            raise RecommendationError("防守输入：需要完整的5人不同角色队伍")
-        seconds = configured_seconds("AUTOPCR_ARENA_MZQ_TIMEOUT", 120)
-        state = RequestState(time.monotonic() + seconds, Event())
-        collected = [[] for _ in defends]
-        cached_attacks = [set() for _ in defends]
-        outcome = {'ttl': 300}
-        endpoint = str(self.endpoint_provider())
-        errors = []
-        groups = None
-        try:
-            await asyncio.wait_for(self._query(state, endpoint, available, defends, collected,
-                                             cached_attacks, errors, outcome, snapshot), seconds)
-            # Successful queries include combination work in the mzq budget.
-            if len(defends) > 1:
-                remaining = state.deadline - time.monotonic()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError()
-                groups = await asyncio.wait_for(self._cpu_work(
-                    state, combine_recommendations, [group[:64] for group in collected], state.stop), remaining)
-        except asyncio.CancelledError:
-            state.stop.set()
-            raise
-        except asyncio.TimeoutError:
-            errors.append("超时：mzq阶段预算已耗尽")
-        except (RecommendationError, TrainingError) as error:
-            errors.append(str(error))
-        except (OSError, ValueError, KeyError, sqlite3.Error):
-            errors.append("模型或缓存：加载、校验或数据库访问失败")
-            log.exception("回刺推荐阶段失败")
-        finally:
-            state.stop.set()
-        if errors:
-            log.warning("回刺mzq：%s", "; ".join(dict.fromkeys(errors)))
-        # A cache row may have expired while refresh was running.
-        for index, records in enumerate(collected):
-            fresh_enough = [record for record in records
-                            if 0 <= time.time() - record.completed_at <= outcome['ttl']]
-            if len(fresh_enough) != len(records):
-                groups = None
-            collected[index][:] = fresh_enough
-        if groups is None:
-            # Bounded recovery from already validated partial results. Cooperative
-            # cancellation also applies while presenting these surviving results.
-            stop = Event()
-            future = asyncio.create_task(asyncio.to_thread(
-                combine_recommendations, [group[:64] for group in collected], stop)) if len(defends) > 1 else None
-            try:
-                groups = ([[record] for record in sorted(collected[0], key=lambda r: r.rank)]
-                          if future is None else await asyncio.shield(future))
-            finally:
-                stop.set()
-                if future is not None and not future.done():
-                    await asyncio.shield(future)
-        if not groups:
-            raise RecommendationError("；".join(dict.fromkeys(errors)) if errors else "无解：没有完整的不重复可用方案")
-        result = [[record.result(snapshot, record.attack in cached_attacks[index]) for index, record in enumerate(group)]
-                  for group in groups]
-        if errors:
-            result[0][0].comment[0].msg += '；刷新提示：' + '；'.join(dict.fromkeys(errors))
-        return result
-
-    async def _query(self, state, endpoint, available, defends, collected, cached_attacks, errors, outcome, snapshot):
-        from ..jjc_server.simulation_config import build_battle_request
-        digest = await self._cpu_work(state, self._bundle)
-        params = build_battle_request([], [], REPEAT_COUNT)
-        identity = self.identity_provider(endpoint)
-        unknown_key = (endpoint, digest, json.dumps(params, sort_keys=True))
-        if getattr(self, '_last_environment', None) != unknown_key:
-            self._unknown_contexts.clear()
-            self._templates.clear()
-            self._last_environment = unknown_key
-        session_id = self._unknown_contexts.setdefault(unknown_key, uuid.uuid4().hex)
-        metadata = dict(model=digest, endpoint_digest=hashlib.sha256(endpoint.encode()).hexdigest(),
-                        parameters=self._battle_request([], [], snapshot, {}), validation=VALIDATION_VERSION,
-                        mode='max-training-actual-rank-progression-auto-five-star', training=snapshot.fingerprint,
-                        engine_data=identity, process=None if identity else self._process_id,
-                        session=None if identity else session_id)
-        template_context = training_digest([endpoint, identity, digest, params,
-                                            None if identity else session_id])
-        ttl = 15 * 86400 if identity else 300
-        outcome['ttl'] = ttl
-
-        async def defend_query(index, defend, session):
-            lock_key = (context, defend, tuple(sorted(available)))
-            lock = self._build_locks.setdefault(lock_key, asyncio.Lock())
-            async with lock:
-                records = await self._db_work(state, self._read, context, defend, available, ttl)
-                collected[index].extend(records)
-                cached_attacks[index].update(record.attack for record in records)
-                if len(records) >= 16:
-                    return
-                history = await self._db_work(state, self._history, defend, available)
-                try:
-                    candidates = await self._cpu_work(state, self._candidates, state, digest, defend, available, history)
-                except RecommendationError:
-                    raise
-                except Exception as error:
-                    log.warning("回刺模型推理失败：%s", type(error).__name__)
-                    raise RecommendationError("模型推理：加载或候选生成失败") from None
-                candidates = [team for team in candidates
-                              if valid_team(team, available) and team not in cached_attacks[index]]
-                if not candidates:
-                    return
-                fresh, invalid = await self._simulate(session, endpoint, state, candidates, defend, snapshot, templates)
-                errors.extend(invalid)
-                if invalid and not identity:
-                    self._unknown_contexts.pop(unknown_key, None)
-                    self._templates.clear()
-                merged = {record.attack: record for record in records}
-                merged.update((record.attack, record) for record in fresh)
-                collected[index][:] = sorted(merged.values(), key=lambda record: record.rank)
-                if fresh:
-                    await self._db_work(state, self._write, state, context, metadata, fresh)
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                templates = await self._warm_templates(session, endpoint, state, template_context,
-                    set(available).union(*defends), defends[0])
-            except BaseException:
-                if not identity:
-                    self._unknown_contexts.pop(unknown_key, None)
-                raise
-            metadata['templates'] = training_digest(templates)
-            context = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
-            tasks = [asyncio.create_task(defend_query(index, defend, session)) for index, defend in enumerate(defends)]
-            try:
-                await asyncio.gather(*tasks)
-            except BaseException as error:
-                if (not identity and isinstance(error, RecommendationError)
-                        and str(error).startswith(('模拟连接', '模拟协议'))):
-                    self._unknown_contexts.pop(unknown_key, None)
-                    self._templates.clear()
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
+    def _frequent(self, available):
+        """Historical high-win teams are filler proposals, never verified wins."""
+        if not self.history_path.is_file():
+            return []
+        with closing(sqlite3.connect(self.history_path.resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=1)) as conn:
+            deadline = time.monotonic() + 1
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            sources = [name for name in ("jjc_results", "jjc_results_buffer_b", "jjc_results_buffer_c")
+                       if name in tables]
+            if not sources or 'jjc_teams' not in tables:
+                return []
+            union = ' UNION ALL '.join(f'SELECT * FROM {name}' for name in sources)
+            owned = self._owned_filter(available)
+            query = f"""SELECT a.unit_1,a.unit_2,a.unit_3,a.unit_4,a.unit_5,
+                SUM(r.win_0_15+r.win_15_30+r.win_30_60+r.win_60_90) AS victories,
+                SUM(r.win_0_15+r.win_15_30+r.win_30_60+r.win_60_90+r.losses+r.timeouts) AS runs
+                FROM ({union}) r JOIN jjc_teams a ON a.team_id=r.attack_team_id
+                WHERE {owned} AND r.last_battle_ts>=? GROUP BY r.attack_team_id
+                HAVING runs>=3 AND victories>=0.8*runs
+                ORDER BY CAST(victories AS REAL)/runs DESC, COUNT(*) DESC, r.attack_team_id LIMIT 500"""
+            return [tuple(sorted(row[:5])) for row in conn.execute(query, (time.time()-30*86400,))
+                    if valid_team(row[:5], available)][:100]
 
 
 _services = weakref.WeakKeyDictionary()

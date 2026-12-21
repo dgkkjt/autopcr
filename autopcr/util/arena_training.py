@@ -32,7 +32,7 @@ def integer(value, name, minimum=0, maximum=None):
 
 
 def needs_five_star_change(unit):
-    return unit.unit_rarity == 5 and unit.battle_rarity != 0
+    return unit.unit_rarity == 5 and unit.battle_rarity not in (None, 0, 5)
 
 
 def effective_rarity(unit):
@@ -75,9 +75,7 @@ def progression_payload(data, database):
     nodes = {str(integer(item.node_id, '属性节点ID', 1)): integer(item.enhance_level, '属性节点等级')
              for item in knight.talent_skill_last_enhanced_page_node_list}
     latest = knight.team_skill_latest_node
-    if latest is None:
-        raise TrainingError('账号练度：大师节点状态缺失，请刷新账号数据')
-    master_id = integer(latest.node_id, '大师节点ID')
+    master_id = integer(latest.node_id, '大师节点ID') if latest is not None else 0
     master = ({str(master_id): integer(latest.enhance_level, '大师节点等级')} if master_id else {})
     roles = {}
     for item in data.unit_role_list:
@@ -120,6 +118,17 @@ class TrainingSnapshot:
 
 class ActualArenaQueryResult(ArenaQueryResult):
     _training_snapshot = PrivateAttr(default=None)
+    _profile = PrivateAttr(default=None)
+    _slot = PrivateAttr(default=None)
+    _target = PrivateAttr(default=())
+    _score = PrivateAttr(default=0.0)
+    _notes = PrivateAttr(default=())
+
+
+def training_profile(database):
+    """A local data update must invalidate warm templates before the next cache read."""
+    return digest([database.dbmgr.ver, database.team_max_level, database.equip_max_rank,
+                   database.equip_max_rank_equip_slot, database.unique_equipment_max_level])
 
 
 def build_snapshot(data, available, database=None):
@@ -128,7 +137,10 @@ def build_snapshot(data, available, database=None):
         database = db
     if data is None or data.unit is None:
         raise TrainingError('账号练度：缺少本次账号数据')
-    progression = progression_payload(data, database)
+    try:
+        progression = progression_payload(data, database)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise TrainingError('账号练度：全局加成数据不完整，请刷新账号数据') from exc
     units, errors = {}, []
     requested = tuple(sorted(available))
     for uid in requested:
@@ -137,8 +149,6 @@ def build_snapshot(data, available, database=None):
         except (TrainingError, AttributeError, KeyError, TypeError, ValueError) as error:
             reason = str(error) if isinstance(error, TrainingError) else '字段缺失或类型不正确'
             errors.append(f'{uid}：{reason}')
-    if errors:
-        raise TrainingError('账号练度：数据不完整或无法准确表示；' + '；'.join(errors[:3]))
     if len(units) < 5:
         raise TrainingError('账号练度：可准确转换的角色不足5人；' + '；'.join(errors[:3]))
     return TrainingSnapshot(canonical(units), canonical(progression), requested, tuple(errors))

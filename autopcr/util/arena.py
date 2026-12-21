@@ -1,36 +1,69 @@
-from typing import List, Set, Tuple
-import json, asyncio, time
-from os.path import join, exists
-from random import choice, sample, choices
+"""Account-independent PCRDFans queries, storage and display for counterattack."""
+import asyncio
+import json
+import logging
+import math
+import time
+import weakref
+from collections import OrderedDict
+from itertools import combinations
+from random import choices, random
 
-from ..model.custom import PLACEHOLDER, ArenaQueryType, ArenaQueryUnit, ArenaRegion, ArenaQueryResult, ArenaQueryResponse
+from ..model.custom import ArenaQueryType, ArenaQueryUnit, ArenaRegion, ArenaQueryResponse
 from . import aiorequests, pcrdapi
-from ..util.logger import instance as logger
+from .arena_store import DAY, ArenaStore, Job, valid_ids
+from .arena_support import valid_team
+from .arena_training import ActualArenaQueryResult
 
-try:
-    from hoshino.modules.priconne.arena.arena import curpath as CACHE_DIR
-except:
-    from ..constants import CACHE_DIR
+log = logging.getLogger(__name__)
+REGIONS = {1: (2, 4, 3), 2: (1, 3, 4), 3: (1, 2, 4), 4: (1, 3, 2)}
 
-RECENTTIME = 3600 * 24 * 5
+
+def job_score(up, down, source='exact', age_days=0):
+    """huannai_arena/model.py cal_socre and score. Draw the jitter once per row."""
+    total = up + down
+    base = up / (total + .0001) * 2 - 1 + math.log(total + .01, 100) + random() / 1000
+    if source == 'old':
+        base *= math.exp(-.01 * (age_days - 5))
+    weight, offset = {'near': (.75, 32), 'frequent': (.5, 1)}.get(source, (1, 16))
+    return base * weight / 3 * 100 + offset
+
+
+def simulation_score(rate, seconds, source='exact'):
+    weight, offset = {'near': (.7, 4), 'frequent': (.6, 2)}.get(source, (1, 6))
+    return (rate * 100 + max(0, 10 - seconds / 1000)) * weight / 110 * 100 + offset
+
+
+def job_result(job, target):
+    result = None
+    if job.payload:
+        try:
+            detail = ActualArenaQueryResult.model_validate(json.loads(job.payload))
+            if (tuple(sorted(u.id for u in detail.atk)) == job.attack
+                    and tuple(sorted(u.id for u in detail.deff)) == job.defense):
+                result = detail
+        except (ValueError, TypeError, AttributeError):
+            pass
+    if result is None:
+        def team(ids):
+            return [ArenaQueryUnit(id=uid, star=0, equip=False) for uid in ids]
+        result = ActualArenaQueryResult(atk=team(job.attack), deff=team(job.defense))
+    result.up, result.down = job.up, job.down
+    near = job.defense != target
+    result._target = target
+    result.query_type = ArenaQueryType.APPROXIMATION if near else ArenaQueryType.NORMAL
+    result._score = job_score(job.up, job.down, 'near' if near else 'exact')
+    return result
+
 
 class ArenaQuery:
-    bufferpath = join(CACHE_DIR, 'buffer')
-    timepath = join(bufferpath, 'buffer.json')
-    buffer = {}
-    querylock = asyncio.Lock()
-
-    def __init__(self):
-        logger.info(f"using cache {self.timepath}")
-        if not exists(self.timepath):
-            from os import makedirs
-            from os.path import dirname
-            makedirs(dirname(self.timepath), exist_ok = True)
-            with open(self.timepath, 'w', encoding="utf-8") as fp:
-                fp.write("{}")
-
-        with open(self.timepath, 'r', encoding="utf-8") as fp:
-            self.buffer = json.load(fp)
+    def __init__(self, store=None):
+        self.store = store or ArenaStore()
+        self.querylock = asyncio.Lock()
+        self.pending = {}
+        self.waiters = {}
+        self.reads = {}
+        self.full_refresh = OrderedDict()
 
     _endpoint = 'https://api.pcrdfans.com/x/v1/search'
     _headers = {
@@ -42,7 +75,7 @@ class ArenaQuery:
         "Authorization": "",
         "Host": "api.pcrdfans.com",
     }
-    
+
     @staticmethod
     def _getNonce():
         return ''.join(choices("0123456789abcdefghijklmnopqrstuvwxyz", k=16))
@@ -67,266 +100,217 @@ class ArenaQuery:
     def _dumps(x):
         return json.dumps(x, ensure_ascii=False).replace(' ', '')
 
-    def save_buffer(self):
-        with open(self.timepath, 'w', encoding="utf-8") as fp:
-            json.dump(self.buffer, fp, ensure_ascii=False, indent=4)
-
-    def result_path(self, key: str) -> str:
-        return join(self.bufferpath, f'{key}.json') 
-
-    def is_exist_result(self, key: str) -> bool:
-        return exists(self.result_path(key))  
-
-    def load_result(self, key: str) -> List[ArenaQueryResult]:
-        with open(self.result_path(key), 'r', encoding="utf-8") as fp:
-            ret = json.load(fp)
-        return [ArenaQueryResult.parse_obj(o) for o in ret]
-
-    def save_result(self, key: str, result: List[ArenaQueryResult]):
-        timestamp = int(time.time())
-        self.buffer[key] = timestamp
-        self.save_buffer()
-
-        with open(self.result_path(key), 'w', encoding="utf-8") as fp:
-            json.dump([json.loads(ret.json(by_alias=True)) for ret in result], fp, indent=4, ensure_ascii=False)
-
-    def is_recent_time(self, timestamp: int) -> bool:
-        return int(time.time()) - timestamp < RECENTTIME
-
-    def is_recent_buffer(self, key: str) -> bool:
-        return self.is_recent_time(self.buffer.get(key, 0)) and self.is_exist_result(key)
-
-    def key(self, defend: List[int], region: ArenaRegion) -> str:
-        return ''.join([str(x // 100) for x in sorted(defend)]) + str(int(region))
-
-    def anti_key(self, key: str) -> Tuple[List[int], ArenaRegion]:
-        region = ArenaRegion(int(key[-1]))
-        key = key[:-1]
-        from textwrap import wrap
-        units = list(map(lambda x: int(x) * 100 + 1, wrap(key, 4)))
-        return (units, region)
-
-    def save(self, defend: List[int], region: ArenaRegion, result: List[ArenaQueryResult]):
-        key = self.key(defend, region)
-        self.save_result(key, result)
-
-    async def query(self, units: List[int], region: ArenaRegion) -> List[ArenaQueryResult]:
-        result = await self.do_query(units, region)
-        if result:
-            self.save(units, region, result)
-        return result
-
-    async def do_query(self, units: List[int], region: ArenaRegion) -> List[ArenaQueryResult]:
+    async def do_query(self, units, region):
         async with self.querylock:
+            key = tuple(units), int(region)
+            if self.waiters.get(key) == 0:
+                return None
             await asyncio.sleep(1)
-            try:
-                data = ArenaQuery._get_query_payload(units, region)
-                data['_sign'] = pcrdapi.sign(ArenaQuery._dumps(data), data['nonce'])
-                resp = await aiorequests.post(
-                    ArenaQuery._endpoint,
-                    headers=ArenaQuery._headers,
-                    data=ArenaQuery._dumps(data).encode('utf8'),
-                    timeout=5,
-                )
-                res = await resp.json()
-                res = ArenaQueryResponse.parse_obj(res)
-                if res.code:
-                    raise ValueError(f'服务器报错：返回值{res.code}')
-                return res.data.result if res.data else []
-            except aiorequests.requests.ConnectionError as e:
-                return []
-            except aiorequests.requests.ReadTimeout as e:
-                return []
-            except Exception as e:
-                raise e
+            if self.waiters.get(key) == 0:
+                return None
+            data = self._get_query_payload(units, region)
+            data['_sign'] = pcrdapi.sign(self._dumps(data), data['nonce'])
+            resp = await aiorequests.post(self._endpoint, headers=self._headers,
+                                          data=self._dumps(data).encode('utf8'), timeout=5)
+            resp.raise_for_status()
+            response = ArenaQueryResponse.model_validate(await resp.json())
+            if response.code:
+                raise ValueError(f'PCRDFans 返回错误码 {response.code}')
+            return response.data
 
-    def is_approximate_team(self, lunits: List[int], lregion: ArenaRegion, units: List[int], region: ArenaRegion) -> bool:
-        if lregion != region and lregion != ArenaRegion.ALL:
-            return False
-        return len(set(lunits) & set(units)) >= 4
+    async def _online(self, defense, region):
+        try:
+            data = await self.do_query(list(defense), region)
+        except Exception as exc:
+            log.warning('PCRDFans 联网查询失败 (%s)', type(exc).__name__)
+            return [], 'PCRDFans 联网查询失败（' + type(exc).__name__ + '）'
+        now = int(time.time())
+        jobs = {}
+        if not data or not data.result:
+            return [], ''
+        partial = data.page.hasMore or data.page.page != 1
+        for item in data.result:
+            atk = tuple(sorted(u.id for u in item.atk))
+            actual = tuple(sorted(u.id for u in item.deff))
+            if not (valid_ids(atk) and valid_ids(actual)
+                    and set(defense).issubset(actual) and min(item.up, item.down) >= 0):
+                partial = True
+                continue
+            jobs.setdefault((actual, atk), Job(atk, actual, item.up, item.down, now,
+                                                item.model_dump_json(by_alias=True), region))
+        values = list(jobs.values())
+        if not jobs:
+            return [], 'PCRDFans 返回的攻防阵容不完整'
+        # Read just the first page. Partial pages and four-unit queries cannot replace a group.
+        merge = len(defense) == 4 or partial
+        try:
+            await self.store.save(values, region, merge=merge)
+        except Exception as exc:
+            log.warning('PCRDFans 缓存写入失败 (%s)', type(exc).__name__)
+            return values, 'PCRDFans 写入缓存失败，已保留在线作业'
+        if not merge:
+            key = defense, region
+            self.full_refresh[key] = time.monotonic() + 5 * DAY
+            self.full_refresh.move_to_end(key)
+            if len(self.full_refresh) > 1024:
+                self.full_refresh.popitem(last=False)
+        return values, ''
 
-    async def get_approximate_attack(self, units: List[int], region: ArenaRegion) -> List[ArenaQueryResult]:
-        if len(units) > 5 or len(units) < 4:
-            raise ValueError("仅支持4或5人的近似解查询")
-        candidate: List[str] = [key for key in self.buffer if self.is_approximate_team(*self.anti_key(key), units, region)]
-        result: List[ArenaQueryResult] = [ret.__setattr__('query_type', ArenaQueryType.APPROXIMATION) or ret for key in candidate for ret in self.load_result(key)]
+    async def query(self, defense, region, warnings):
+        # Only share raw public rows. Never share account filtering or recommendation state.
+        key = tuple(sorted(defense)), int(region)
+        if key not in self.pending or self.pending[key].done():
+            task = asyncio.create_task(self._online(*key))
+            self.pending[key] = task
+            self.waiters[key] = 0
 
-        result = sorted(result, key=lambda x: self.attack_score(x), reverse=True)
-        return result
+            def done(future):
+                if self.pending.get(key) is future:
+                    self.pending.pop(key, None)
+                    self.waiters.pop(key, None)
+                if not future.cancelled():
+                    future.exception()
 
-    def attack_score(self, record: ArenaQueryResult) -> float: # the bigger, the better
-        up_vote = record.up
-        down_vote = record.down
+            task.add_done_callback(done)
+        current = self.pending[key]
+        self.waiters[key] += 1
+        try:
+            values, warning = await asyncio.shield(current)
+            if warning:
+                warnings.add(warning)
+            return values
+        finally:
+            if self.pending.get(key) is current:
+                self.waiters[key] -= 1
 
-        total_vote = up_vote + down_vote
-        if total_vote == 0:
-            return 0
+    async def _shared_read(self, key, fetch):
+        task = self.reads.get(key)
+        if task is None or task.done():
+            task = self.reads[key] = asyncio.create_task(fetch())
 
-        def mean(x) -> float:
-            return (x[0] + x[1]) / 2
+            def done(future):
+                if self.reads.get(key) is future:
+                    self.reads.pop(key, None)
+                if not future.cancelled():
+                    future.exception()
 
-        from .statistics import wilson_score_interval as proportion_confint
-        positive_rate_ci = proportion_confint(up_vote, total_vote)
-        negative_rate_ci = proportion_confint(down_vote, total_vote)
-        composite_score = mean(positive_rate_ci) - mean(negative_rate_ci)
-        return composite_score 
+            task.add_done_callback(done)
+        return await asyncio.shield(task)
 
-    async def get_other_region_result(self, defen: List[int], region: ArenaRegion) -> List[ArenaQueryResult]:
-        query_seq = {
-            ArenaRegion.ALL: [ArenaRegion.CN, ArenaRegion.JP, ArenaRegion.TW],  
-            ArenaRegion.CN: [ArenaRegion.ALL, ArenaRegion.TW, ArenaRegion.JP], 
-            ArenaRegion.TW: [ArenaRegion.ALL, ArenaRegion.CN, ArenaRegion.JP],
-            ArenaRegion.JP: [ArenaRegion.ALL, ArenaRegion.TW, ArenaRegion.CN]
-        }
+    async def frequent(self):
+        return await self._shared_read('frequent', self.store.frequent)
 
-        query_seq = query_seq.get(region, [])
-        result = []
-        for other_region in query_seq:
-            other_key = self.key(defen, other_region)
-            if self.is_exist_result(other_key):
-                logger.debug(f'存在它服({other_region})缓存，作为降级备用')
-                result = self.load_result(other_key)
-                break
-        else:
-            logger.debug(f'不存在它服缓存')
-        return result
+    async def _read(self, target, region, warnings, **opts):
+        try:
+            key = target, int(region), tuple(opts.items())
+            return await self._shared_read(key, lambda: self.store.read(target, region, **opts))
+        except Exception as exc:
+            log.warning('PCRDFans 缓存读取失败 (%s)', type(exc).__name__)
+            warnings.add('PCRDFans 缓存不可用，尝试在线查询')
+            return None
 
-    async def get_attack(self, available_unit: Set[int], defen: List[int], region : ArenaRegion = ArenaRegion.CN, *, strict=False) -> List[ArenaQueryResult]:
-        result = []
+    async def collect(self, available, defense, output, warnings, region=ArenaRegion.CN, *, published=None):
+        """Publish usable results incrementally so a timeout retains partial work."""
+        target = tuple(sorted(defense))
+        if len(target) not in (4, 5) or len(set(target)) != len(target):
+            warnings.add("PCRDFans 需要 4 或 5 名不同的防守角色")
+            return
+        region = int(region)
+        by_attack = {}
 
-        if len(defen) < 4:
-            raise ValueError("暂不支持少于4人的搜索")
-        elif len(defen) > 5:
-            raise ValueError("不支持大于5人的搜索")
-        elif len(defen) == 4:
-            result = await self.get_approximate_attack(defen, region)
-        else:
-            key = self.key(defen, region)
-
-            if self.is_recent_buffer(key):
-                logger.debug(f'存在本服({region})近缓存，直接使用')
-                result = self.load_result(key)
-            else:
-                degrade_result = self.load_result(key) if self.is_exist_result(key) else await self.get_other_region_result(defen, region)
-                result = await self.query(defen, region)
-                if not result:
-                    if degrade_result:
-                        logger.debug(f'使用缓存')
-                        result = degrade_result
-                    else:
-                        logger.debug(f'查询近似解')
-                        result = await self.get_approximate_attack(defen, region)
-
-        result = [team for team in result if all(unit.id in available_unit for unit in team.atk)]
-        if strict:
-            from .arena_support import valid_team
-            result = [team for team in result if valid_team([unit.id for unit in team.atk], available_unit)]
-        result = sorted(result, key=lambda x: self.attack_score(x), reverse=True)
-        return result
-
-    def build_placeholder_result(self, units: List[int]) -> ArenaQueryResult:
-        ret = ArenaQueryResult(down=10)
-        ret.atk = [ArenaQueryUnit(id=unit, equip=False,star=5) for unit in units]
-        ret.query_type = ArenaQueryType.PLACEHOLDER
-        return ret
-
-    def replace_placeholder(self, available_unit: Set[int], teams: List[ArenaQueryResult], *, strict=False) -> List[ArenaQueryResult]:
-        placeholder = [index for index, value in enumerate(teams) if value == PLACEHOLDER]
-        if len(placeholder) != 1:
-            raise ValueError("仅支持替换一个占位符")
-        placeholder = placeholder[0]
-
-        candidate_unit = available_unit - set(unit.id for team in teams for unit in team.atk)
-        if strict:
-            from .arena_support import valid_team
-            if len(candidate_unit) < 5:
-                raise ValueError("可用角色不足以补齐占位队伍")
-            cached = []
-            for key in tuple(self.buffer):
-                try:
-                    units = self.anti_key(key)[0]
-                    if valid_team(units, candidate_unit):
-                        cached.append(units)
-                except (ValueError, TypeError, IndexError):
+        def accept(jobs):
+            changed = set()
+            for job in jobs:
+                if not valid_team(job.attack, available):
                     continue
-            candidates = choice(cached) if cached else sample(sorted(candidate_unit), 5)
-            teams = list(teams)
-            teams[placeholder] = self.build_placeholder_result(candidates)
-            return teams
-        candidates = [key for key in self.buffer if all(unit_id in candidate_unit for unit_id in self.anti_key(key)[0])]
-        if candidates:
-            candidates = self.anti_key(choice((candidates)))[0]
-        else:
-            candidates = sample(list(available_unit), 5)
-        teams[placeholder] = self.build_placeholder_result(candidates)
-        return teams
+                variants = by_attack.setdefault(job.attack, {})
+                # An online update replaces this exact pair even when its votes fell.
+                variants[job.defense] = job_result(job, target)
+                changed.add(job.attack)
+            for attack in changed:
+                variants = by_attack[attack]
+                output[attack] = variants.get(target) or max(variants.values(), key=lambda r: r._score)
+            if changed and published is not None:
+                published.set()
 
-    def have_placeholder(self, teams: List[ArenaQueryResult]) -> bool:
-        return PLACEHOLDER in teams
+        db_available = True
+        if len(target) == 5:
+            jobs = await self._read(target, region, warnings, fresh=True)
+            db_available = jobs is not None
+            accept(jobs or [])
+            online = []
+            if not jobs:
+                online = await self.query(target, region, warnings)
+                accept(online)
+            if not output and db_available:
+                others = tuple(r for r in REGIONS[region] if r != 1)
+                previous = await self._read(target, region, warnings, other_regions=others)
+                db_available = previous is not None
+                for tier in (region, *others):
+                    regions = (0, 1, region) if tier == region else (tier,)
+                    accept(j for j in previous or [] if j.region in regions)
+                    if output:
+                        break
+            # Recent individual rows may have come from an incomplete four-unit
+            # search. Refresh once if even historical rows have no usable attack.
+            if jobs and not output and self.full_refresh.get((target, region), 0) <= time.monotonic():
+                accept(await self.query(target, region, warnings))
+            if output:
+                return
+            if jobs or online:
+                warnings.add('精确作业不符合账号持有或 Rank 条件，尝试近似解')
 
-    async def get_multi_attack(self, available_unit: Set[int], defens: List[List[int]], region : ArenaRegion = ArenaRegion.CN, *, limit=None, strict=False) -> List[List[ArenaQueryResult]]:
-        if limit is not None:
-            from threading import Event
-            from .arena_support import top_combinations, valid_team
-            attacks = [await self.get_attack(available_unit, defen, region, strict=strict) + [PLACEHOLDER] for defen in defens]
-            # Snapshot mutable cache keys before moving work to a thread.
-            from copy import copy
-            worker = copy(self)
-            worker.buffer = dict(self.buffer)
-            stop = Event()
-            scores = {id(team): self.attack_score(team) for group in attacks for team in group}
+        if db_available:
+            accept(await self._read(target, region, warnings, approximate=True) or [])
+        for four in combinations(target, 4):
+            if any(target in variants for variants in by_attack.values()):
+                break
+            subset = set(four)
+            count = sum(any(subset.issubset(actual) for actual in variants) for variants in by_attack.values())
+            if count < 10:
+                accept(await self.query(four, region, warnings))
+        if not output:
+            warnings.add('PCRDFans 未取得账号可用作业')
 
-            def transform(group):
-                ids = [unit.id for team in group for unit in team.atk]
-                if len(ids) != len(set(ids)):
-                    return None
-                if strict and any(team != PLACEHOLDER and not valid_team([unit.id for unit in team.atk], available_unit) for team in group):
-                    return None
-                try:
-                    return worker.replace_placeholder(available_unit, list(group), strict=strict) if worker.have_placeholder(group) else group
-                except ValueError:
-                    return None
+    async def get_attack(self, available_unit, defen, region=ArenaRegion.CN):
+        results = {}
+        await self.collect(available_unit, defen, results, set(), region)
+        return sorted(results.values(), key=lambda t: t._score, reverse=True)
 
-            def key(group):
-                return -sum(scores[id(team)] if id(team) in scores else self.attack_score(team) for team in group)
-
-            future = asyncio.create_task(asyncio.to_thread(top_combinations, attacks, key, limit, stop, transform))
-            try:
-                return await asyncio.shield(future)
-            finally:
-                stop.set()
-                if not future.done():
-                    await asyncio.shield(future)
-        attacks = [await self.get_attack(available_unit, defen, region) + [PLACEHOLDER] for defen in defens]
-        from itertools import product
-        cartesian = product(*attacks)
-        candidates: List[List[ArenaQueryResult]] = list(
-                map(lambda x: list(x), 
-                    filter(lambda x: len(set(unit.id for attack in x for unit in attack.atk)) == 
-                           sum(1 for attack in x for unit in attack.atk), 
-                           cartesian))) # only allow one placeholder
-
-        candidates = [team if not self.have_placeholder(team) else self.replace_placeholder(available_unit, team) for team in candidates]
-        candidates = sorted(candidates, key=lambda x: sum(self.attack_score(attack) for attack in x), reverse=True)
-        return candidates
-
-    def str_result(self, result: List[ArenaQueryResult]):
-        msg = ""
+    @staticmethod
+    def str_result(result):
         from ..db.database import db
-        for id, ret in enumerate(result):
-            head = f"{id + 1}. {db.format_date(db.parse_time(ret.updated)) if ret.updated else ''}:"
-            tail = f"{ret.up}/{ret.down}"
-            if ret.query_type == ArenaQueryType.APPROXIMATION:
-                tail += f"(近似解)"
-            elif ret.query_type == ArenaQueryType.PLACEHOLDER:
-                tail = f"凑解"
-            elif ret.query_type == ArenaQueryType.MZQ:
-                tail = f"mzq模拟 {ret.up}胜/{ret.down}未胜"
-            comment = '\n'.join([f"  | {db.format_date(db.parse_time(c.date)) if c.date else ''}: {c.msg.strip()}" for c in ret.comment[:3] if c.msg.strip()]) if ret.comment else "  | 无评论"
-            msg += f'''{head}【{" ".join([db.get_unit_name(unit.id) for unit in ret.atk])}】 {tail}
-{comment}
-'''
+        lines = []
+        for index, team in enumerate(result, 1):
+            slot = getattr(team, '_slot', None)
+            title = f"进攻第{slot}队" if slot else f"{index}."
+            ids = " ".join(db.get_unit_name(u.id) for u in team.atk)
+            if team.query_type == ArenaQueryType.MZQ:
+                label = f"MZQ 模拟 {team.up}胜/{team.down}未胜"
+            elif team.query_type == ArenaQueryType.PLACEHOLDER:
+                label = "凑解，未针对当前防守验证"
+            else:
+                label = f"PCRDFans {team.up}赞/{team.down}踩"
+                if team.updated:
+                    label += ' ' + team.updated
+            lines.append(f"{title}【{ids}】 {label}")
+            if team.deff and getattr(team, '_target', ()):
+                actual = {u.id for u in team.deff}
+                target = set(team._target)
+                if actual != target:
+                    def names(units):
+                        return ' '.join(db.get_unit_name(uid) for uid in sorted(units)) or '未知'
+                    lines.append(f"  | 近似解，原防守【{names(actual - target)}】→ 当前【{names(target - actual)}】")
+            lines.extend('  | ' + note for note in getattr(team, '_notes', ()))
+            lines.extend(f"  | {c.date} {c.msg.strip()}" for c in (team.comment or [])[:3] if c.msg.strip())
+        return '\n'.join(lines)
 
-        return msg
 
-instance = ArenaQuery()
+_queries = weakref.WeakKeyDictionary()
+
+
+def current_query():
+    loop = asyncio.get_running_loop()
+    if loop not in _queries:
+        _queries[loop] = ArenaQuery()
+    return _queries[loop]
