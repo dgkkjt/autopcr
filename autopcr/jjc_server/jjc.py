@@ -1308,7 +1308,7 @@ class JJCRecordManager:
         *,
         defend_mode: bool = False,
         limit: Optional[int] = 10,
-        available_units: Iterable[int] | None = None,
+        available_units: Optional[Iterable[int]] = None,
     ) -> List[List[JJCRecord]]:
         """Combine cached per-defense results without caching final PJJC groups."""
         started = time.perf_counter()

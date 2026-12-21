@@ -214,17 +214,24 @@ class CounterattackService:
         return await self._work(self._db, self._db_gate, state, function, *args, drain=True)
 
     def _bundle(self):
+        from ..jjc_server.onnx_model_manager import BUNDLE_FORMAT
+
         manifest_bytes = (self.model_dir / "manifest.json").read_bytes()
         manifest = json.loads(manifest_bytes)
+        required = {"generator.onnx", "critic.onnx", "vocabulary.json"}
+        if manifest.get("format") == BUNDLE_FORMAT:
+            required.add("embeddings.npz")
+        elif manifest.get("format") != "autopcr_jjc_onnx_v1":
+            raise RecommendationError("模型校验：不支持的模型包格式")
         hashes = {}
         for name, expected in manifest["files"].items():
-            if name not in {"generator.onnx", "critic.onnx", "vocabulary.json"}:
+            if name not in required:
                 raise RecommendationError("模型校验：清单包含未知文件")
             actual = hashlib.sha256((self.model_dir / name).read_bytes()).hexdigest()
             if actual != expected:
                 raise RecommendationError(f"模型校验：{name} SHA256不匹配")
             hashes[name] = actual
-        if set(hashes) != {"generator.onnx", "critic.onnx", "vocabulary.json"}:
+        if set(hashes) != required:
             raise RecommendationError("模型校验：模型包不完整")
         return hashlib.sha256(manifest_bytes + json.dumps(hashes, sort_keys=True).encode()).hexdigest()
 
@@ -345,7 +352,7 @@ class CounterattackService:
         self._load_model(digest)
         if not self._model.supports_team(defend):
             raise RecommendationError("角色支持：模型不支持该防守")
-        roster = sorted(uid for uid in available if self._model.vocabulary.contains(uid))
+        roster = sorted(uid for uid in available if self._model.supports_team((uid,)))
         if len(roster) < 5:
             raise RecommendationError("角色不足：账号与模型词表交集不足5人")
         exact, hot = history
